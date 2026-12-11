@@ -5,7 +5,6 @@
 import type { CheerioAPI } from "cheerio";
 
 import {
-    Application,
     Capability,
     CloudflareError,
     ContentRating,
@@ -14,7 +13,6 @@ import {
     inputRow,
     selectRow,
     sourceInfo,
-    switchRow,
     type Chapter,
     type ChapterDetails,
     type DiscoverSection,
@@ -29,23 +27,17 @@ import {
     type TagSection,
 } from "../../common";
 
-import { deriveReaderKey, signReaderPath, type ReaderKey } from "./crypto";
 import {
+    CHAPTER_COUNT_OPTIONS,
     CHAPTER_LIST_OPTIONS,
     CONTENT_RATING_OPTIONS,
-    COUNTRY_OPTIONS,
     DEFAULT_CONTENT_RATINGS,
     DEMOGRAPHIC_OPTIONS,
     DOMAIN,
     FIELDS,
     FILTERS,
-    HAS_CHAPTERS,
     MATCH_MODE_OPTIONS,
     ORDER_OPTIONS,
-    PAGE_SIZE,
-    READER_BUILD,
-    READER_SECRET,
-    SECTIONS,
     SECTION_DEFINITIONS,
     SECTION_IDS,
     SECTION_OPTIONS,
@@ -53,53 +45,41 @@ import {
     SORT_OPTIONS,
     STATE_KEYS,
     STATUS_OPTIONS,
+    TAG_GROUPS,
     TYPE_OPTIONS,
-    UPLOAD_CHOICE_OPTIONS,
     filterTag,
     splitFilterTag,
-    type FacetsResponse,
-    type LatestResponse,
+    type BrowseResult,
     type PageMetadata,
-    type ReaderKeyResponse,
-    type ReaderLimit,
     type SectionId,
-    type Series,
-    type SeriesListResponse,
-    type UploadChoice,
+    type SiteTag,
 } from "./models";
 import {
     ToonkotsuInterceptor,
     fetchBrowse,
-    fetchDiscoveryRanking,
-    fetchFacets,
-    fetchLatest,
-    fetchReadingRanking,
+    fetchChapterLikes,
+    fetchChapters,
+    fetchCurrentId,
+    fetchPageCount,
     fetchSeries,
-    fetchSiteSession,
-    requestChapter,
-    requestReaderKey,
-    type CatalogueParams,
+    fetchTags,
+    fromAppId,
 } from "./network";
 import {
+    OLD_ID,
     fromTagId,
-    hasWrappedKeys,
-    parseChapterPages,
     parseChapters,
     parseMangaDetails,
     parseMangaIdFromUrl,
-    parseRatingId,
-    parseReaderKeyResponse,
-    parseTagGroups,
-    toCarouselItems,
-    toFeaturedItems,
-    toLatestItems,
+    toDiscoverItems,
     toSearchResults,
+    toTagId,
 } from "./parsers";
 
 export const ToonkotsuInfo = sourceInfo({
     name: "Toonkotsu",
     description: "Extension that pulls content from toonkotsu.com.",
-    version: "1.0.4",
+    version: "2.0.0",
     icon: "icon.png",
     language: "English",
     websiteBaseURL: DOMAIN,
@@ -107,34 +87,50 @@ export const ToonkotsuInfo = sourceInfo({
     capabilities: [Capability.CHAPTERS, Capability.HOME_PAGE, Capability.CLOUDFLARE, Capability.SETTINGS],
 });
 
-type ReaderSession = { readerKey: ReaderKey; response: ReaderKeyResponse };
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-type SectionData =
-    | { kind: "series"; items: Series[]; hasNext: boolean }
-    | { kind: "latest"; items: LatestResponse["items"]; hasNext: boolean };
-
-const hasNextPage = (data: SeriesListResponse, page: number): boolean =>
-    data.hasNextPage ??
-    (typeof data.total === "number"
-        ? page * (data.limit ?? PAGE_SIZE) < data.total
-        : data.items.length >= PAGE_SIZE);
+type Params = Record<string, string | undefined>;
 
 export class Toonkotsu extends PopmangoSource {
-    private facetsPromise?: Promise<FacetsResponse>;
-    private readerKeyPromise?: Promise<ReaderSession | undefined>;
-    private siteSessionPromise?: Promise<unknown>;
+    /** Page counts from the last chapter list, by chapter id. */
+    private pageCounts = new Map<string, number>();
+    /** Old ids being looked up, so a library refresh asks once each. */
+    private lookups = new Map<string, Promise<string>>();
 
     constructor(cheerio: CheerioAPI) {
         super(cheerio, {
             domain: DOMAIN,
             settingsKeys: SETTINGS_KEYS,
-            rateLimit: { numberOfRequests: 5, bufferInterval: 1, ignoreImages: true },
+            // The site keeps its chapter list to one request a second, and
+            // 0.8 cannot slow one kind of request alone; pages keep their pace.
+            rateLimit: { numberOfRequests: 4, bufferInterval: 1 },
+            apiRateLimit: { numberOfRequests: 1, bufferInterval: 1 },
             interceptor: new ToonkotsuInterceptor(),
         });
+        // Builds from before the relaunch kept a guest session here, which the
+        // site no longer has; nothing stores a cookie now. The Cloudflare
+        // clearance lives in the app's own cookie store, not this one.
+        this.cookieStorage.clear();
     }
 
     override getMangaShareUrl(mangaId: string): string {
-        return `${DOMAIN}/title/${mangaId}`;
+        const known = this.idMap[mangaId];
+        return OLD_ID.test(mangaId) && !known ? `${DOMAIN}/title/${mangaId}` : `${DOMAIN}/manga/${known ?? mangaId}`;
+    }
+
+    /** A library refresh needs nothing beyond the id for the chapter list. */
+    protected override mangaForChapterList(mangaId: string): SourceManga {
+        return {
+            mangaId,
+            mangaInfo: {
+                primaryTitle: "",
+                secondaryTitles: [],
+                thumbnailUrl: "",
+                synopsis: "",
+                status: "Unknown",
+                contentRating: ContentRating.EVERYONE,
+            },
+        };
     }
 
     // -----------------------------------------------------------------
@@ -155,8 +151,28 @@ export class Toonkotsu extends PopmangoSource {
         return types.length > 0 ? [...new Set(types)] : ids;
     }
 
-    private get hiddenTags(): string[] {
-        return this.settings.stringArray(STATE_KEYS.HIDDEN_TAGS);
+    /**
+     * The hidden tags' site ids.
+     *
+     * They are saved encoded, as the settings screen's options are. Tags saved
+     * before the relaunch are names, and are matched to the site's tags by
+     * name; one the site no longer has is dropped.
+     */
+    private hiddenTags(siteTags: SiteTag[]): string[] {
+        const saved = this.settings.stringArray(STATE_KEYS.HIDDEN_TAGS).map(fromTagId);
+        if (siteTags.length === 0) {
+            return saved;
+        }
+        return [
+            ...new Set(
+                saved.flatMap((value) => {
+                    const tag = siteTags.find(
+                        (candidate) => candidate.id === value || candidate.name.toLowerCase() === value.toLowerCase(),
+                    );
+                    return tag ? [tag.id] : [];
+                }),
+            ),
+        ];
     }
 
     /** The rows to show; nothing chosen means all of them. */
@@ -183,42 +199,27 @@ export class Toonkotsu extends PopmangoSource {
         ];
     }
 
-    private get uploadChoice(): UploadChoice {
-        return this.settings.choice(
-            STATE_KEYS.UPLOAD_CHOICE,
-            UPLOAD_CHOICE_OPTIONS.map(({ id }) => id),
-            "best",
-        );
-    }
-
-    /**
-     * Off by default, unlike 0.9.
-     *
-     * 0.9 shows the size beside the group as part of telling uploads apart; a
-     * 0.8 chapter row has only its title for it, where a size reads as noise.
-     */
-    private get showUploadSize(): boolean {
-        return this.settings.boolean(STATE_KEYS.SHOW_UPLOAD_SIZE, false);
+    private get idMap(): Record<string, string> {
+        const map = this.settings.get(STATE_KEYS.ID_MAP);
+        return map !== null && typeof map === "object" ? (map as Record<string, string>) : {};
     }
 
     override async getSettingsSections(): Promise<MenuSection[]> {
-        // The tags come from the site; when it cannot be reached, the ones
-        // already hidden stay listed so they can still be shown again.
-        const tagOptions: Tag[] = await this.getFacets().then(
-            (facets) =>
-                parseTagGroups(facets, ["pornographic"])
-                    .flatMap(({ tags }) => tags)
-                    .sort((a, b) => a.title.localeCompare(b.title)),
-            () => this.hiddenTags.map((id) => ({ id, title: fromTagId(id) })),
-        );
+        // When the site cannot be reached, the tags already hidden stay listed
+        // so they can still be shown again.
+        const siteTags = await this.getTags().catch((): SiteTag[] => []);
+        const tagOptions: Tag[] =
+            siteTags.length > 0
+                ? [...siteTags]
+                      .sort((a, b) => a.name.localeCompare(b.name))
+                      .map(({ id, name }) => ({ id: toTagId(id), title: name }))
+                : this.settings.stringArray(STATE_KEYS.HIDDEN_TAGS).map((id) => ({ id, title: fromTagId(id) }));
 
         return [
             {
                 id: "browse",
                 header: "Browse",
-                footer:
-                    "Applies to the home page and search. Pornographic titles are only requested when that rating " +
-                    "is on. Choosing no rating or type means the defaults.",
+                footer: "Applies to the home page and search. Choosing no rating or type means the defaults.",
                 rows: [
                     selectRow("content_ratings", {
                         label: "Content ratings",
@@ -238,7 +239,10 @@ export class Toonkotsu extends PopmangoSource {
                         label: "Hidden tags",
                         options: tagOptions,
                         multiple: true,
-                        get: () => this.hiddenTags,
+                        get: () =>
+                            siteTags.length > 0
+                                ? this.hiddenTags(siteTags).map(toTagId)
+                                : this.settings.stringArray(STATE_KEYS.HIDDEN_TAGS),
                         set: (value) => this.settings.set(STATE_KEYS.HIDDEN_TAGS, value),
                     }),
                 ],
@@ -247,14 +251,10 @@ export class Toonkotsu extends PopmangoSource {
                 id: "chapters",
                 header: "Chapters",
                 footer:
-                    "One per Chapter keeps one upload of each chapter, taken from your Preferred Groups in list " +
-                    "order, otherwise the best of any group. Hidden Groups' uploads are left out either way. " +
-                    "Separate group names with commas; they aren't case sensitive. Upload Choice says which upload " +
-                    "is best, complete ones first: Best Quality the widest, then the largest; Smallest Download the " +
-                    "lightest, which is less to download and decrypt. Equal uploads go to the newer one. Upload " +
-                    "Size adds each upload's size to its title; under One per Group it also lists a group's uploads " +
-                    "of different sizes separately. Changing these lists other uploads of the same chapters, so " +
-                    "chapters read under one choice can show as unread under another.",
+                    "One per Chapter keeps one upload of each chapter: your Preferred Groups' first, in list " +
+                    "order, otherwise the most liked. Hidden Groups' uploads are left out either way. Separate " +
+                    "group names with commas; they aren't case sensitive. Changing these lists other uploads of " +
+                    "the same chapters, so chapters read under one choice can show as unread under another.",
                 rows: [
                     selectRow("chapter_list", {
                         label: "Chapter List",
@@ -271,17 +271,6 @@ export class Toonkotsu extends PopmangoSource {
                         label: "Preferred Groups",
                         get: () => this.settings.string(STATE_KEYS.PREFERRED_GROUPS, ""),
                         set: (value) => this.settings.set(STATE_KEYS.PREFERRED_GROUPS, value),
-                    }),
-                    selectRow("upload_choice", {
-                        label: "Upload Choice",
-                        options: UPLOAD_CHOICE_OPTIONS,
-                        get: () => [this.uploadChoice],
-                        set: (value) => this.settings.set(STATE_KEYS.UPLOAD_CHOICE, value[0] ?? "best"),
-                    }),
-                    switchRow("show_upload_size", {
-                        label: "Upload Size",
-                        get: () => this.showUploadSize,
-                        set: (value) => this.settings.set(STATE_KEYS.SHOW_UPLOAD_SIZE, value),
                     }),
                 ],
             },
@@ -308,108 +297,69 @@ export class Toonkotsu extends PopmangoSource {
 
     async getDiscoverSections(): Promise<DiscoverSection[]> {
         const visible = new Set<string>(this.visibleSections);
-        return SECTION_IDS.filter((id) => visible.has(id)).map((id) => SECTION_DEFINITIONS[id]);
+        return SECTION_IDS.filter((id) => visible.has(id)).map((id) => {
+            const { params: _params, ...section } = SECTION_DEFINITIONS[id];
+            return section;
+        });
     }
 
     async getDiscoverSectionItems(section: DiscoverSection, metadata: unknown): Promise<PagedResults<DiscoverSectionItem>> {
+        const definition = SECTION_DEFINITIONS[section.id as SectionId];
+        if (definition === undefined) {
+            return { items: [] };
+        }
         const previous = metadata as PageMetadata | undefined;
         const page = previous?.page ?? 1;
-        const ratings = this.contentRatings;
-        const data = await this.loadSection(section.id, page, this.catalogueParams(ratings));
-        const allowed = (series: Series) => ratings.includes(parseRatingId(series));
-        const seen = new Set(previous?.seen ?? []);
-
-        let items: DiscoverSectionItem[];
-        if (data.kind === "latest") {
-            // The feed lists every new chapter, but the site shows each title once, at its newest.
-            items = toLatestItems(
-                data.items.filter(({ series }) => {
-                    if (seen.has(series.id)) {
-                        return false;
-                    }
-                    seen.add(series.id);
-                    return allowed(series);
-                }),
-            );
-        } else if (section.type === DiscoverSectionType.featured) {
-            // Ranks are the site's positions, so a title hidden by the settings leaves its number unused.
-            items = toFeaturedItems(
-                data.items.flatMap((series, index) =>
-                    allowed(series) ? [{ series, rank: (page - 1) * PAGE_SIZE + index + 1 }] : [],
-                ),
-            );
-        } else {
-            items = toCarouselItems(
-                data.items.filter(allowed),
-                section.type === DiscoverSectionType.prominentCarousel ? "prominentCarouselItem" : "simpleCarouselItem",
-            );
-        }
-
+        const shown = previous?.shown ?? 0;
+        const result = await this.browse({ ...(await this.catalogueParams()), ...definition.params }, page);
+        const items = toDiscoverItems(
+            result.items,
+            section.type === DiscoverSectionType.featured ? "featuredCarouselItem" : "simpleCarouselItem",
+            shown + 1,
+        );
         return {
             items,
-            metadata: data.hasNext
-                ? ({ page: page + 1, ...(data.kind === "latest" ? { seen: [...seen] } : {}) } satisfies PageMetadata)
-                : undefined,
+            metadata: hasNext(result) ? ({ page: page + 1, shown: shown + items.length } satisfies PageMetadata) : undefined,
         };
-    }
-
-    private async loadSection(sectionId: string, page: number, params: CatalogueParams): Promise<SectionData> {
-        switch (sectionId) {
-            case SECTIONS.MOST_READ:
-            case SECTIONS.TRENDING: {
-                const data = await fetchReadingRanking(sectionId === SECTIONS.TRENDING ? "trending" : "views", {
-                    ...params,
-                    sort: "latest",
-                    order: "desc",
-                    page,
-                });
-                return { kind: "series", items: data.items, hasNext: hasNextPage(data, page) };
-            }
-            case SECTIONS.HIDDEN_GEMS: {
-                const data = await fetchDiscoveryRanking("gems", { ...params, page });
-                return { kind: "series", items: data.items, hasNext: hasNextPage(data, page) };
-            }
-            case SECTIONS.LATEST: {
-                const data = await fetchLatest(page, params);
-                return { kind: "latest", items: data.items, hasNext: data.hasNextPage ?? false };
-            }
-            case SECTIONS.RECENTLY_ADDED:
-                return this.browseSection({ ...params, sort: "new", order: "desc", page }, page);
-            case SECTIONS.THIS_SEASON:
-                return this.browseSection({ ...params, discovery: "seasonal", page }, page);
-            case SECTIONS.COMPLETED:
-                return this.browseSection({ ...params, discovery: "completed", page }, page);
-            default:
-                return { kind: "series", items: [], hasNext: false };
-        }
-    }
-
-    private async browseSection(params: CatalogueParams, page: number): Promise<SectionData> {
-        const data = await fetchBrowse(params);
-        return { kind: "series", items: data.items, hasNext: hasNextPage(data, page) };
     }
 
     /**
      * What every catalogue request carries.
      *
-     * The settings' types and hidden tags narrow every list; pornographic
-     * titles are only requested when that rating is on. A hidden tag a search
-     * asks for is shown for that search.
+     * Every rating or type chosen is the site's own default, so then nothing
+     * is sent. A hidden tag a search asks for is shown for that search.
      */
-    private catalogueParams(ratings: string[], extraExcluded: string[] = [], included: string[] = []): CatalogueParams {
+    private async catalogueParams(ratings = this.contentRatings, included: string[] = []): Promise<Params> {
+        const siteTags = await this.getTags().catch((error: unknown): SiteTag[] => {
+            if (error instanceof CloudflareError) {
+                throw error;
+            }
+            return [];
+        });
         const types = this.types;
-        const languages =
-            types.length < TYPE_OPTIONS.length
-                ? TYPE_OPTIONS.filter(({ id }) => types.includes(id)).flatMap(({ languages }) => languages)
-                : [];
-        const exclude = [...new Set([...this.hiddenTags.map(fromTagId), ...extraExcluded])].filter(
-            (tag) => !included.includes(tag),
-        );
         return {
-            sfw: !ratings.includes("pornographic"),
-            originalLanguage: languages.join(",") || undefined,
-            exclude: exclude.join(",") || undefined,
+            rating: ratings.length < CONTENT_RATING_OPTIONS.length ? ratings.join(",") : undefined,
+            origin:
+                types.length < TYPE_OPTIONS.length
+                    ? TYPE_OPTIONS.filter(({ id }) => types.includes(id))
+                          .map(({ origin }) => origin)
+                          .join(",")
+                    : undefined,
+            without: this.hiddenTags(siteTags).filter((id) => !included.includes(id)).join(",") || undefined,
         };
+    }
+
+    /** One page of the catalogue; the site's pages count from 0. */
+    private async browse(params: Params, page: number): Promise<BrowseResult> {
+        const request = { ...params, page: page > 1 ? String(page - 1) : undefined };
+        // A slow list comes back empty while the site prepares it. 0.8 cannot
+        // wait the 8 seconds the site does, so it asks once more, a request's
+        // spacing later, and then says so.
+        const result = (await fetchBrowse(request)) ?? (await fetchBrowse(request, true));
+        if (result === undefined) {
+            throw new Error("Toonkotsu is still preparing this list. Try again in a few seconds.");
+        }
+        return result;
     }
 
     // -----------------------------------------------------------------
@@ -421,7 +371,7 @@ export class Toonkotsu extends PopmangoSource {
      *
      * 0.8 has no sort control or single-choice picker, so those are tag
      * sections too: where only one value makes sense, the first chosen wins.
-     * Every tag group filters the same genres parameter.
+     * Every tag group filters the same tags parameter.
      */
     override async getFilterSections(): Promise<TagSection[]> {
         const section = (id: string, title: string, options: readonly Tag[]): TagSection => ({
@@ -430,42 +380,40 @@ export class Toonkotsu extends PopmangoSource {
             tags: options.map((option) => filterTag(id, option.id, option.title)),
         });
 
-        let tagGroups: TagSection[] = [];
+        let siteTags: SiteTag[] = [];
         try {
-            tagGroups = parseTagGroups(await this.getFacets(), this.contentRatings);
+            siteTags = await this.getTags();
         } catch (error: unknown) {
             if (error instanceof CloudflareError) {
                 throw error;
             }
             // The fixed filters still work without the site's tag list.
         }
+        const tagGroups = TAG_GROUPS.flatMap(({ id, title }) => {
+            const tags = siteTags
+                .filter((tag) => tag.group === id)
+                .sort((a, b) => a.name.localeCompare(b.name))
+                .map((tag) => filterTag(FILTERS.TAG, toTagId(tag.id), tag.name));
+            return tags.length > 0 ? [{ id: `${FILTERS.TAG}-${id}`, title, tags }] : [];
+        });
 
         return [
             section(FILTERS.SORT, "Sort by", SORT_OPTIONS),
             section(FILTERS.ORDER, "Order", ORDER_OPTIONS),
             section(FILTERS.RATING, "Content rating", CONTENT_RATING_OPTIONS),
+            section(FILTERS.COUNTRY, "Type", TYPE_OPTIONS.map(({ origin, title }) => ({ id: origin, title }))),
             section(FILTERS.STATUS, "Status", STATUS_OPTIONS),
             section(FILTERS.DEMOGRAPHIC, "Demographic", DEMOGRAPHIC_OPTIONS),
-            section(FILTERS.COUNTRY, "Country", COUNTRY_OPTIONS),
-            ...tagGroups.map((group) => ({
-                id: `${FILTERS.GENRE}-${group.id}`,
-                title: group.title,
-                tags: group.tags.map((tag) => filterTag(FILTERS.GENRE, tag.id, tag.title)),
-            })),
-            section(FILTERS.INC_MODE, "Tag inclusion mode", MATCH_MODE_OPTIONS),
-            section(FILTERS.EXC_MODE, "Tag exclusion mode", MATCH_MODE_OPTIONS),
-            section(FILTERS.OPTIONS, "Options", [{ id: HAS_CHAPTERS, title: "Has chapters" }]),
+            ...tagGroups,
+            section(FILTERS.MODE, "Included tags match", MATCH_MODE_OPTIONS),
+            section(FILTERS.CHAPTERS, "Chapters", CHAPTER_COUNT_OPTIONS),
         ];
     }
 
-    /** The site's ranges and author filter are typed rather than picked. */
     override async getSearchFieldList(): Promise<SearchField[]> {
         return [
             { id: FIELDS.YEAR_FROM, name: "Year from", placeholder: "e.g. 2015" },
             { id: FIELDS.YEAR_TO, name: "Year to", placeholder: "e.g. 2024" },
-            { id: FIELDS.CHAPTERS_MIN, name: "Chapters from", placeholder: "e.g. 10" },
-            { id: FIELDS.CHAPTERS_MAX, name: "Chapters to", placeholder: "e.g. 200" },
-            { id: FIELDS.AUTHOR, name: "Author", placeholder: "Name" },
         ];
     }
 
@@ -480,11 +428,12 @@ export class Toonkotsu extends PopmangoSource {
         const pastedId = parseMangaIdFromUrl(title);
         if (pastedId) {
             try {
-                const manga = await this.getMangaInfo(pastedId);
+                // A link from before the relaunch is added under the title's new id.
+                const manga = await this.getMangaInfo(await this.siteId(pastedId));
                 return {
                     items: [
                         {
-                            mangaId: pastedId,
+                            mangaId: manga.mangaId,
                             title: manga.mangaInfo.primaryTitle,
                             imageUrl: manga.mangaInfo.thumbnailUrl,
                             contentRating: manga.mangaInfo.contentRating,
@@ -495,7 +444,7 @@ export class Toonkotsu extends PopmangoSource {
                 if (error instanceof CloudflareError) {
                     throw error;
                 }
-                // URL lookup is optional; an unresolved link continues as an ordinary search.
+                // A link that leads nowhere continues as an ordinary search.
             }
         }
 
@@ -505,52 +454,39 @@ export class Toonkotsu extends PopmangoSource {
 
         const page = (metadata as PageMetadata | undefined)?.page ?? 1;
         const ratings = chosen(FILTERS.RATING).length > 0 ? chosen(FILTERS.RATING) : this.contentRatings;
-        const includedGenres = chosen(FILTERS.GENRE).map(fromTagId);
-        const excludedGenres = (excluded.get(FILTERS.GENRE) ?? []).map(fromTagId);
+        const includedTags = chosen(FILTERS.TAG).map(fromTagId);
+        const excludedTags = (excluded.get(FILTERS.TAG) ?? []).map(fromTagId);
+        const params = await this.catalogueParams(ratings, includedTags);
 
-        // Best Match ranks by the text query, so without one the site's default order applies.
-        const requested = chosen(FILTERS.SORT)[0];
-        const sortId =
-            requested === "relevance" && !title
-                ? "lastUploadedChapterAt"
-                : (requested ?? (title ? "relevance" : "lastUploadedChapterAt"));
-        const sort = SORT_OPTIONS.find(({ id }) => id === sortId)?.value ?? "latest";
-        // The site only ever sends whole numbers here, so anything else typed is left out, not sent.
-        const whole = (field: string): number | undefined => {
-            const value = textField(query, field);
-            return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+        // Best Match ranks by the text, so without any it is the site's default order.
+        const sort = chosen(FILTERS.SORT)[0];
+        const year = (field: string): string | undefined => {
+            const value = query.parameters[field];
+            return typeof value === "string" && /^\d{4}$/.test(value.trim()) ? value.trim() : undefined;
         };
 
-        const params = this.catalogueParams(ratings, excludedGenres, includedGenres);
-        const data = await fetchBrowse({
-            ...params,
-            q: title || undefined,
-            originalLanguage: chosen(FILTERS.COUNTRY).join(",") || params.originalLanguage,
-            genres: includedGenres.join(",") || undefined,
-            genreMode: chosen(FILTERS.INC_MODE)[0],
-            excludeMode: chosen(FILTERS.EXC_MODE)[0],
-            demographic: chosen(FILTERS.DEMOGRAPHIC).join(",") || undefined,
-            status:
-                chosen(FILTERS.STATUS)
-                    .map((id) => STATUS_OPTIONS.find((option) => option.id === id)?.value ?? id)
-                    .join(",") || undefined,
-            author: textField(query, FIELDS.AUTHOR),
-            yearFrom: whole(FIELDS.YEAR_FROM),
-            yearTo: whole(FIELDS.YEAR_TO),
-            chaptersMin: whole(FIELDS.CHAPTERS_MIN),
-            chaptersMax: whole(FIELDS.CHAPTERS_MAX),
-            hasChapters: chosen(FILTERS.OPTIONS).includes(HAS_CHAPTERS) ? "true" : undefined,
-            sort,
-            // Best Match has no direction. Every other sort takes the Order
-            // filter, as on the site, which otherwise starts a title list at A
-            // and every other list newest or highest first.
-            order: sort === "relevance" ? "desc" : (chosen(FILTERS.ORDER)[0] ?? (sort === "title" ? "asc" : "desc")),
+        const result = await this.browse(
+            {
+                ...params,
+                q: title || undefined,
+                sort: sort === "relevance" && !title ? undefined : sort,
+                dir: chosen(FILTERS.ORDER)[0] === "asc" ? "asc" : undefined,
+                tags: includedTags.join(",") || undefined,
+                without: [...new Set([...(params.without?.split(",") ?? []), ...excludedTags])].join(",") || undefined,
+                mode: chosen(FILTERS.MODE)[0] === "any" ? "any" : undefined,
+                origin: chosen(FILTERS.COUNTRY).join(",") || params.origin,
+                status: chosen(FILTERS.STATUS).join(",") || undefined,
+                demographic: chosen(FILTERS.DEMOGRAPHIC).join(",") || undefined,
+                ch: chosen(FILTERS.CHAPTERS)[0],
+                from: year(FIELDS.YEAR_FROM),
+                to: year(FIELDS.YEAR_TO),
+            },
             page,
-        });
+        );
 
         return {
-            items: toSearchResults(data.items.filter((series) => ratings.includes(parseRatingId(series)))),
-            metadata: hasNextPage(data, page) ? ({ page: page + 1 } satisfies PageMetadata) : undefined,
+            items: toSearchResults(result.items),
+            metadata: hasNext(result) ? ({ page: page + 1 } satisfies PageMetadata) : undefined,
         };
     }
 
@@ -559,191 +495,96 @@ export class Toonkotsu extends PopmangoSource {
     // -----------------------------------------------------------------
 
     async getMangaInfo(mangaId: string): Promise<SourceManga> {
+        const id = await this.siteId(mangaId);
         // The tag list only sorts the tags into groups, so the details still
         // open without it.
-        const [series, facets] = await Promise.all([
-            fetchSeries(mangaId),
-            this.getFacets().catch((): FacetsResponse => ({})),
-        ]);
-        return parseMangaDetails(series, mangaId, facets);
+        const [page, siteTags] = await Promise.all([fetchSeries(id), this.getTags().catch((): SiteTag[] => [])]);
+        return parseMangaDetails(page, mangaId, siteTags);
     }
 
     async getChapterList(sourceManga: SourceManga): Promise<Chapter[]> {
-        return parseChapters(await fetchSeries(sourceManga.mangaId), sourceManga, {
-            mainOnly: this.deduplicateChapters,
-            showSize: this.showUploadSize,
-            choice: this.uploadChoice,
+        const id = await this.siteId(sourceManga.mangaId);
+        const mainOnly = this.deduplicateChapters;
+        const response = await fetchChapters(id);
+        const { chapters, pages } = parseChapters(response, sourceManga, {
+            mainOnly,
             hiddenGroups: this.groupList(STATE_KEYS.HIDDEN_GROUPS),
             preferredGroups: this.groupList(STATE_KEYS.PREFERRED_GROUPS),
+            likes: mainOnly ? await fetchChapterLikes(id) : undefined,
         });
+        for (const [chapterId, count] of pages) {
+            this.pageCounts.set(chapterId, count);
+        }
+        return chapters;
     }
 
+    /**
+     * Each page is the site's own: an SVG holding the page's image strips,
+     * which the app draws as one picture.
+     */
     async getPages(chapter: Chapter): Promise<ChapterDetails> {
-        const pages = await this.readChapter(chapter.chapterId);
-        if (pages) {
-            return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
+        const upload = fromAppId(chapter.chapterId);
+        if (!upload.includes("~")) {
+            throw new Error("This chapter is from before Toonkotsu's relaunch. Refresh the chapter list.");
         }
-        // The site's human check needs the reader to see it, so the chapter is
-        // opened in the site's own reader to pass it there. The session it is
-        // passed in is the one the next read should use, so nothing from this
-        // attempt is kept.
-        this.siteSessionPromise = undefined;
-        this.readerKeyPromise = undefined;
-        throw new CloudflareError(
-            Application.createRequest({
-                url: `${DOMAIN}/chapter/${chapter.chapterId}`,
-                method: "GET",
-                headers: { "user-agent": await Application.getDefaultUserAgent() },
-            }),
-        );
+        const count = this.pageCounts.get(chapter.chapterId) ?? (await fetchPageCount(upload));
+        return {
+            id: chapter.chapterId,
+            mangaId: chapter.sourceManga.mangaId,
+            pages: Array.from({ length: count }, (_, index) => `${DOMAIN}/api/page/${upload}/data/${index}`),
+        };
     }
 
     // -----------------------------------------------------------------
     // Internals
     // -----------------------------------------------------------------
 
-    private getFacets(): Promise<FacetsResponse> {
-        return (this.facetsPromise ??= fetchFacets().catch((error: unknown) => {
-            this.facetsPromise = undefined;
-            throw error;
-        }));
-    }
-
-    /** The site issues its guest cookie here, and the reader refuses a visitor without one. */
-    private getSiteSession(fresh = false): Promise<unknown> {
-        return (this.siteSessionPromise ??= fetchSiteSession(fresh).catch((error: unknown) => {
-            this.siteSessionPromise = undefined;
-            throw error;
-        }));
-    }
-
-    /** Resolves undefined when the site asks for its human check before handing out a key. */
-    private getReaderKey(fresh = false): Promise<ReaderSession | undefined> {
-        return (this.readerKeyPromise ??= (async () => {
-            await this.getSiteSession();
-            const { status, data } = await requestReaderKey(fresh);
-            if (status < 200 || status >= 300) {
-                const limit = status === 429 ? (data as ReaderLimit | undefined) : undefined;
-                if (needsHumanCheck(limit)) {
-                    return undefined;
-                }
-                throw readerError(status, limit, "the reader key");
-            }
-            const response = parseReaderKeyResponse(data);
-            return { readerKey: deriveReaderKey(response, READER_SECRET), response };
-        })().then(
-            (session) => {
-                if (!session) {
-                    this.readerKeyPromise = undefined;
-                }
-                return session;
-            },
-            (error: unknown) => {
-                this.readerKeyPromise = undefined;
-                throw error;
-            },
-        ));
-    }
-
-    /** Resolves undefined when the site asks for its human check. */
-    private async readChapter(chapterId: string): Promise<string[] | undefined> {
-        const path = `/api/manga/chapter/${chapterId}`;
-        await this.getSiteSession();
-
-        let { status, data } = await requestChapter(path);
-        if (status === 401 || status === 403) {
-            this.siteSessionPromise = undefined;
-            await this.getSiteSession(true);
-            ({ status, data } = await requestChapter(path));
-        }
-
-        if (status >= 200 && status < 300 && !hasWrappedKeys(data)) {
-            return parseChapterPages(data);
-        }
-        // A human check or a wait stands however the chapter is asked for; any
-        // other refusal, or masked page keys, is answered by signing.
-        if (needsHumanCheck(status === 429 ? (data as ReaderLimit | undefined) : undefined)) {
-            return undefined;
-        }
-        return this.readSigned(chapterId, path);
+    private getTags(): Promise<SiteTag[]> {
+        return this.settings.remembered(STATE_KEYS.TAGS, DAY_MS, fetchTags);
     }
 
     /**
-     * Reads a chapter with a signed request.
+     * The site's id for a title in the library.
      *
-     * An expired key, and a refused guest session with it, are refreshed once.
-     * 0.9 then recovers a rotated signing secret by running the site's reader
-     * in a web view; 0.8 has nothing to run it in, so a reader that has moved
-     * on is reported as such instead.
+     * Titles saved before the relaunch carry its old ids. The old address
+     * still leads to the title, so each is looked up once and remembered. An
+     * old-looking id the old address doesn't know is taken as a new one.
      */
-    private async readSigned(chapterId: string, path: string): Promise<string[] | undefined> {
-        for (let attempt = 0; ; attempt++) {
-            const session = await this.getReaderKey(attempt > 0);
-            if (!session) {
-                return undefined;
-            }
-
-            const { readerKey, response } = session;
-            const { status, data } = await requestChapter(path, signReaderPath(readerKey, path));
-            if (status >= 200 && status < 300) {
-                return parseChapterPages(data, readerKey);
-            }
-
-            const limit = (status === 429 ? data : undefined) as ReaderLimit | undefined;
-            const sessionRejected = status === 401 || status === 403;
-            const signingRejected = sessionRejected || limit?.resign === true;
-            if (attempt === 0 && signingRejected) {
-                this.readerKeyPromise = undefined;
-                if (sessionRejected) {
-                    this.siteSessionPromise = undefined;
-                    await this.getSiteSession(true);
-                }
-                continue;
-            }
-
-            if (needsHumanCheck(limit)) {
-                return undefined;
-            }
-            const readerChanged = signingRejected && response.build !== READER_BUILD;
-            // A guest session the site still refuses, with the reader unchanged,
-            // is one only the site's own pages can set up: 0.8 has no way to
-            // hand a source the web view's cookies, so the reader is sent there.
-            if (sessionRejected && !readerChanged) {
-                return undefined;
-            }
-            throw readerError(status, limit, `chapter ${chapterId}`, readerChanged);
+    private siteId(mangaId: string): Promise<string> {
+        const known = this.idMap[mangaId];
+        if (known) {
+            return Promise.resolve(known);
         }
+        if (!OLD_ID.test(mangaId)) {
+            return Promise.resolve(mangaId);
+        }
+        let lookup = this.lookups.get(mangaId);
+        if (lookup === undefined) {
+            lookup = fetchCurrentId(mangaId).then(
+                (id) => {
+                    this.lookups.delete(mangaId);
+                    if (id === undefined) {
+                        return mangaId;
+                    }
+                    this.settings.set(STATE_KEYS.ID_MAP, { ...this.idMap, [mangaId]: id });
+                    return id;
+                },
+                (error: unknown) => {
+                    this.lookups.delete(mangaId);
+                    throw error;
+                },
+            );
+            this.lookups.set(mangaId, lookup);
+        }
+        return lookup;
     }
 }
 
-// Guests are asked to confirm they are human before reading on. A timed limit
-// is reported with its wait; any other reading limit is the human check.
-const needsHumanCheck = (limit: ReaderLimit | undefined): boolean => {
-    if (limit?.code !== "manga-limit" || limit.resign) {
-        return false;
-    }
-    if (limit.transient || limit.reason === "wait") {
-        throw new Error(
-            `Toonkotsu is limiting reads right now. Try again in ${limit.retryAfterSec || (limit.reason === "wait" ? 600 : 10)} seconds.`,
-        );
-    }
-    return true;
-};
-
-const readerError = (status: number, limit: ReaderLimit | undefined, subject: string, readerChanged = false): Error => {
-    const reason = readerChanged ? " The site's reader has been updated, so this source needs an update too." : "";
-    return new Error(`Could not load ${subject} (status ${status}${limit?.error ? `: ${limit.error}` : ""}).${reason}`);
-};
-
-function textField(query: SearchQuery, field: string): string | undefined {
-    const value = query.parameters[field];
-    return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
+const hasNext = (result: BrowseResult): boolean => result.page + 1 < result.pages;
 
 /** Groups chosen tags by the filter section they came from. */
 function groupTags(tags: Array<{ id: string }>): Map<string, string[]> {
     const chosen = new Map<string, string[]>();
-
     for (const tag of tags) {
         const split = splitFilterTag(tag.id);
         if (split === undefined) {
