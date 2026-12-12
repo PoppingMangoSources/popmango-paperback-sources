@@ -22,6 +22,7 @@ import {
     type SiteTag,
     type TitleRecord,
 } from "./models";
+import { asciiOf, isSvgPage, parsePage, stitchPage } from "./pages";
 import { flightFromHtml, isObject, readFlight } from "./rsc";
 
 /**
@@ -46,7 +47,7 @@ export class ToonkotsuInterceptor extends PaperbackInterceptor {
     }
 
     override async interceptResponse(
-        _request: InterceptedRequest,
+        request: InterceptedRequest,
         response: Response,
         body: ResponseBody,
     ): Promise<ResponseBody> {
@@ -61,9 +62,21 @@ export class ToonkotsuInterceptor extends PaperbackInterceptor {
                 }),
             );
         }
-        // Pages pass through as the site sends them: an SVG of image strips,
-        // which the app draws itself.
-        return body;
+        // Ordinary pages pass through untouched; tall ones come as an SVG of
+        // image slices, which the app cannot read, and are drawn into one image.
+        if (!/\/api\/page\//.test(request.url) || body.raw === undefined || response.status < 200 || response.status >= 300) {
+            return body;
+        }
+        const bytes = App.createByteArray(body.raw);
+        if (!isSvgPage(headerValue(response.headers, "content-type"), asciiOf(bytes.subarray(0, 64)))) {
+            return body;
+        }
+        const layout = parsePage(body.text.includes("<svg") ? body.text : asciiOf(bytes));
+        if (layout === undefined) {
+            throw new Error("Toonkotsu sent a page this source can't read.");
+        }
+        const { data, contentType } = stitchPage(body.raw, layout);
+        return { text: body.text, raw: data, contentType };
     }
 }
 

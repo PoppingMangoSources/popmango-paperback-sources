@@ -5,6 +5,8 @@
 import { DiscoverSectionType, type DiscoverSection, type Tag } from "../../common";
 
 export const DOMAIN = "https://toonkotsu.com";
+/** Where the site's own reader loads pages and covers from. */
+export const IMAGE_DOMAIN = "https://img.toonkotsu.com";
 
 export const STATE_KEYS = {
     CONTENT_RATINGS: "toonkotsu_content_ratings",

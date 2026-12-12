@@ -36,6 +36,7 @@ import {
     DOMAIN,
     FIELDS,
     FILTERS,
+    IMAGE_DOMAIN,
     MATCH_MODE_OPTIONS,
     ORDER_OPTIONS,
     SECTION_DEFINITIONS,
@@ -79,7 +80,7 @@ import {
 export const ToonkotsuInfo = sourceInfo({
     name: "Toonkotsu",
     description: "Extension that pulls content from toonkotsu.com.",
-    version: "2.0.0",
+    version: "2.0.1",
     icon: "icon.png",
     language: "English",
     websiteBaseURL: DOMAIN,
@@ -518,10 +519,7 @@ export class Toonkotsu extends PopmangoSource {
         return chapters;
     }
 
-    /**
-     * Each page is the site's own: an SVG holding the page's image strips,
-     * which the app draws as one picture.
-     */
+    /** The page images, from where the site's own reader loads them; the interceptor draws the tall ones. */
     async getPages(chapter: Chapter): Promise<ChapterDetails> {
         const upload = fromAppId(chapter.chapterId);
         if (!upload.includes("~")) {
@@ -531,7 +529,7 @@ export class Toonkotsu extends PopmangoSource {
         return {
             id: chapter.chapterId,
             mangaId: chapter.sourceManga.mangaId,
-            pages: Array.from({ length: count }, (_, index) => `${DOMAIN}/api/page/${upload}/data/${index}`),
+            pages: Array.from({ length: count }, (_, index) => `${IMAGE_DOMAIN}/api/page/${upload}/data/${index}`),
         };
     }
 

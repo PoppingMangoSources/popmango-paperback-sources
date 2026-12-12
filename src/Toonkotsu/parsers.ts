@@ -13,8 +13,8 @@ import {
 } from "../../common";
 
 import {
-    DOMAIN,
     FILTERS,
+    IMAGE_DOMAIN,
     STATUS_OPTIONS,
     TAG_GROUPS,
     filterTag,
@@ -57,7 +57,8 @@ export const coverUrl = (record: TitleRecord, editions?: CoverEditions): string 
         (chosen?.e ? `ed-e-${chosen.e}.webp` : undefined) ??
         (chosen?.o ? `ed-o-${chosen.o}.webp` : undefined) ??
         record.cover?.trim().replace(/^\/+/, "");
-    return file ? `${DOMAIN}/api/cover/${record.id}/${file}` : "";
+    // 512 pixels wide, as the site's own pages ask for.
+    return file ? `${IMAGE_DOMAIN}/api/cover/${record.id}/${file}?s=512` : "";
 };
 
 const RATING_LADDER: Array<[RegExp, ContentRating]> = [

@@ -30,6 +30,7 @@ for (const dir of ['common', 'src/Toonkotsu']) {
 // ---------------------------------------------------------------------------
 
 const D = 'https://toonkotsu.com';
+const IMG = 'https://img.toonkotsu.com';
 const row = (id, value) => `${id}:${typeof value === 'string' ? value : JSON.stringify(value)}\n`;
 const text = (id, value) => `${id}:T${Buffer.byteLength(value, 'utf8').toString(16)},${value}`;
 const card = (id, title, extra = {}) => ({ id, title, ...extra });
@@ -154,9 +155,9 @@ t('  a chapter link gives its series', parseMangaIdFromUrl('toonkotsu.com/read/w
 t('  so does an encoded one', parseMangaIdFromUrl('https://toonkotsu.com/read/wqk4fp95b%7Ex%7Eaaa'), 'wqk4fp95b');
 t('  an address from before the relaunch', parseMangaIdFromUrl('https://www.toonkotsu.com/title/a1b2c-black-clover'), 'a1b2c');
 t('  another site is not a link', parseMangaIdFromUrl('https://example.com/manga/wqk4fp95b'), undefined);
-t('  the English cover first', coverUrl(blackClover), `${D}/api/cover/wqk4fp95b/ed-e-a1b2.webp`);
-t('  then the original\'s', coverUrl({ ...blackClover, editions: { o: 'c3d4' } }), `${D}/api/cover/wqk4fp95b/ed-o-c3d4.webp`);
-t('  then the plain cover file', coverUrl({ ...blackClover, editions: null }), `${D}/api/cover/wqk4fp95b/9d9ac.jpg`);
+t('  the English cover first', coverUrl(blackClover), `${IMG}/api/cover/wqk4fp95b/ed-e-a1b2.webp?s=512`);
+t('  then the original\'s', coverUrl({ ...blackClover, editions: { o: 'c3d4' } }), `${IMG}/api/cover/wqk4fp95b/ed-o-c3d4.webp?s=512`);
+t('  then the plain cover file', coverUrl({ ...blackClover, editions: null }), `${IMG}/api/cover/wqk4fp95b/9d9ac.jpg?s=512`);
 t('  no cover at all is an empty address', coverUrl({ id: 'w1', title: 'x' }), '');
 t('  a Smut tag is adult, an Ecchi tag mature, none everyone',
   [['Smut'], ['Ecchi'], ['Action']].map(tagNames => contentRatingOf({ id: 'w', title: 'x', tagNames })).join(),
@@ -199,7 +200,7 @@ t('  with the text, tags and year', `${query.get('q')} | ${query.get('tags')} | 
 t('  a tag hidden by name before the relaunch is hidden by its id, beside the excluded one', query.get('without'), 'smut,isekai');
 t('  the ratings chosen in settings', query.get('rating'), 'safe,suggestive,erotica');
 t('  no sort, page or type is sent when none is asked for', ['sort', 'page', 'origin'].map(k => query.has(k)).join(), 'false,false,false');
-t('  results carry the site ids and English covers', `${search.items[0].mangaId} ${search.items[0].imageUrl}`, `wqk4fp95b ${D}/api/cover/wqk4fp95b/ed-e-a1b2.webp`);
+t('  results carry the site ids and English covers', `${search.items[0].mangaId} ${search.items[0].imageUrl}`, `wqk4fp95b ${IMG}/api/cover/wqk4fp95b/ed-e-a1b2.webp?s=512`);
 t('  and their rating', `${search.items[0].contentRating} ${search.items[1].contentRating}`, `${ContentRating.EVERYONE} ${ContentRating.ADULT}`);
 t('  a next page is offered while the site has one', search.metadata?.page, 2);
 await source.getSearchResultItems({ title: '', includedTags: [{ id: 'sort::relevance' }, { id: 'order::asc' }], excludedTags: [], parameters: {} }, { page: 2 });
@@ -220,7 +221,7 @@ t('  and keeps the app\'s id', info.id, 'a1b2c');
 t('  which is remembered', JSON.stringify(saved.get('toonkotsu_id_map')), '{"a1b2c":"wqk4fp95b"}');
 const mi = info.mangaInfo;
 t('  details: title, other titles, cover, status, rating',
-  `${mi.titles.join('|')} ${mi.image} ${mi.status} ${mi.rating}`, `Black Clover|Black Clover (EN)|ブラッククローバー|ブラクロ ${D}/api/cover/wqk4fp95b/ed-e-ee11.webp Ongoing 0.84`);
+  `${mi.titles.join('|')} ${mi.image} ${mi.status} ${mi.rating}`, `Black Clover|Black Clover (EN)|ブラッククローバー|ブラクロ ${IMG}/api/cover/wqk4fp95b/ed-e-ee11.webp?s=512 Ongoing 0.84`);
 t('  the synopsis from its text chunk', mi.desc, synopsis);
 t('  tags by the site\'s groups, spoilers left out, searchable by id',
   mi.tags.map(s => `${s.label}:${s.tags.map(x => `${x.label}=${x.id}`).join(',')}`).join(' | '),
@@ -231,7 +232,7 @@ await source.getChapters('a1b2c');
 t('  the next look-up needs no second trip to the old address', requests.slice(looked).map(r => r.url.replace(D, '')).join(' '), '/api/chapters/wqk4fp95b');
 t('  the chapter list is asked for as the series page would', requests[requests.length - 1].headers.referer, `${D}/manga/wqk4fp95b`);
 const pages = await source.getChapterDetails('a1b2c', 'wqk4fp95b%7Ex%7Eaaa%7Ech0001');
-t('  pages are the site\'s own, one per page, no extra request', `${pages.pages.length} ${pages.pages[54]} ${requests.length - looked}`, `55 ${D}/api/page/wqk4fp95b~x~aaa~ch0001/data/54 1`);
+t('  pages are the site\'s own, one per page, no extra request', `${pages.pages.length} ${pages.pages[54]} ${requests.length - looked}`, `55 ${IMG}/api/page/wqk4fp95b~x~aaa~ch0001/data/54 1`);
 const coldStart = new Toonkotsu(require('cheerio'));
 const cold = await coldStart.getPages({ chapterId: 'wqk4fp95b%7Ex%7Ezzz%7Ech0001', sourceManga: { mangaId: 'wqk4fp95b' } });
 t('  an upload the list did not count is counted from its reader page', `${cold.pages.length} ${last().url}`, `7 ${D}/read/wqk4fp95b~x~zzz~ch0001?_rsc=`);
@@ -251,7 +252,7 @@ t('  One per Chapter asks for likes and uses them', picked.map(c => decodeURICom
 console.log('\nrequests and responses:');
 const sent = (url, headers = {}) => requests.find(r => r.url === url && Object.entries(headers).every(([k, v]) => r.headers[k] === v));
 const interceptor = new (load('src/Toonkotsu/network.js').ToonkotsuInterceptor)();
-const pageRequest = await interceptor.interceptRequest({ url: `${D}/api/page/wqk4fp95b~x~aaa~ch0001/data/0`, method: 'GET', headers: {}, cookies: {} });
+const pageRequest = await interceptor.interceptRequest({ url: `${IMG}/api/page/wqk4fp95b~x~aaa~ch0001/data/0`, method: 'GET', headers: {}, cookies: {} });
 t('  a page goes with the app\'s own accept header, as the device test did', `${pageRequest.headers.accept} ${pageRequest.headers.referer} ${pageRequest.headers['user-agent']}`, `undefined ${D}/ UA`);
 t('  the API asks for JSON', sent(`${D}/api/tags`)?.headers.accept, 'application/json');
 saved.set('stored_cookies', { guest: 'stale' }); // a guest session an older build kept
@@ -262,6 +263,78 @@ challenge = true;
 const blocked = await error(() => coldStart.getChapterList({ mangaId: 'wnew00001' }));
 t('  a Cloudflare challenge opens the site to clear it', `${blocked instanceof CloudflareError} ${blocked.request?.url}`, `true ${D}/`);
 challenge = false;
+
+console.log('\ntall pages, drawn on the app\'s canvas:');
+{
+  // A fake slice: an AVIF-like ftyp box, then its size and a tag the stub image reads back.
+  const fakeSlice = (tag, width, height) => {
+    const head = Buffer.alloc(18);
+    head.writeUInt32BE(16, 0); head.write('ftypavif', 4, 'latin1');
+    head.writeUInt16BE(width, 12); head.writeUInt16BE(height, 14); head.write(tag, 16, 'latin1');
+    return Buffer.concat([head, Buffer.alloc(300, tag.charCodeAt(1))]);
+  };
+  // As on a device: an image is read from a native buffer when it is made, and encode() hands back a new one.
+  const made = [];
+  const draws = [];
+  let canDecode = true;
+  Object.assign(App, {
+    createPBImage: ({ data }) => {
+      const bytes = Buffer.from(data.bytes);
+      const length = 18 + 300;
+      const free = bytes.readUInt32BE(length);
+      made.push({ tag: bytes.toString('latin1', 16, 18), freeBox: bytes.toString('latin1', length + 4, length + 8) === 'free' && free === bytes.length - length });
+      return canDecode ? { width: bytes.readUInt16BE(12), height: bytes.readUInt16BE(14), tag: bytes.toString('latin1', 16, 18) } : { width: 0, height: 0 };
+    },
+    createPBCanvas: () => ({
+      setSize: (w, h) => draws.push(`size ${w}x${h}`),
+      drawImage: (image, sx, sy, sw, sh, dx, dy) => draws.push(`${image.tag} ${sx},${sy} ${sw}x${sh} -> ${dx},${dy}`),
+      encode: format => (format === 'image/jpeg' ? { bytes: Uint8Array.from(Buffer.from('JPEGDATA')), length: 8 } : undefined),
+    }),
+  });
+  const slice = (id, tag, y, height, natural = 1) => `<image id="${id}" x="0" y="${y}" width="800" height="${height}" preserveAspectRatio="none" ` +
+    `href="data:image/avif;base64,${fakeSlice(tag, 800 * natural, height * natural).toString('base64')}"/>`;
+  // Two slices with a 4-row seam between them, and a copy of each shifted over it.
+  const svgPage = (natural = 1) => `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="2400"><use href="#s0" y="4"/><use xlink:href="#s1" y="-4"/>` +
+    `${slice('s0', 'A0', 0, 1200, natural)}${slice('s1', 'A1', 1204, 1196, natural)}</svg>`;
+
+  class AppResponse { // only rawData can be set on the app's own response
+    #raw; #request; #text; #type;
+    constructor(text, rawData, request, type) { this.#text = text; this.#raw = rawData; this.#request = request; this.#type = type; }
+    get data() { return this.#text; }
+    get status() { return 200; }
+    get headers() { return { 'content-type': this.#type }; }
+    get request() { return this.#request; }
+    get rawData() { return this.#raw; }
+    set rawData(value) { this.#raw = value; }
+  }
+  const { InterceptorChain } = load('common/Interceptor.js');
+  const chain = new InterceptorChain({ interceptor: new (load('src/Toonkotsu/network.js').ToonkotsuInterceptor)() });
+  const page = async (text, type = 'image/svg+xml', textToApp = text) => {
+    const request = await chain.interceptRequest({ url: `${IMG}/api/page/wqk4fp95b~x~aaa~ch0001/data/3`, method: 'GET', headers: {}, cookies: [] });
+    const response = new AppResponse(textToApp, { bytes: Uint8Array.from(Buffer.from(text, 'latin1')) }, request, type);
+    const original = response.rawData;
+    return { response, original, returned: await chain.interceptResponse(response) };
+  };
+
+  const plain = await page('RIFF....WEBPVP8 plain page', 'image/webp');
+  t('  an ordinary page passes through untouched', plain.returned === plain.response && plain.response.rawData === plain.original && made.length === 0, true);
+  const tall = await page(svgPage());
+  t('  a tall page is drawn: each copy only where no slice covers it, each slice at its place',
+    draws.join(' | '), 'size 800x2400 | A0 0,1196 800x4 -> 0,1200 | A0 0,0 800x1200 -> 0,0 | A1 0,0 800x4 -> 0,1200 | A1 0,0 800x1196 -> 0,1204');
+  t('  each slice is read once, from the page\'s own buffer, the rest of it a "free" box', made.map(m => `${m.tag}:${m.freeBox}`).join(), 'A0:true,A1:true');
+  t('  the app gets its own response back, holding the drawn page', `${tall.returned === tall.response} ${Buffer.from(tall.response.rawData.bytes).toString()}`, 'true JPEGDATA');
+  draws.length = 0; made.length = 0;
+  await page(svgPage(), 'application/octet-stream', '');
+  t('  found by its first bytes too, when the type and the text say nothing', draws.length, 5);
+  draws.length = 0;
+  await page(svgPage(2));
+  t('  slices larger than their place make a larger page, everything placed to scale', draws.join(' | '),
+    'size 1600x4800 | A0 0,2392 1600x8 -> 0,2400 | A0 0,0 1600x2400 -> 0,0 | A1 0,0 1600x8 -> 0,2400 | A1 0,0 1600x2392 -> 0,2408');
+  canDecode = false;
+  t('  a device that cannot read a slice says so', /couldn't decode/.test((await error(() => page(svgPage()))).message), true);
+  canDecode = true;
+  t('  an SVG with no slices in it says so', /can't read/.test((await error(() => page('<svg width="1" height="1"></svg>'))).message), true);
+}
 
 console.log('\nsettings:');
 const sections = await source.getSettingsSections();
