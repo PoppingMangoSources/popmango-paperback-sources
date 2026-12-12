@@ -297,10 +297,17 @@ console.log('\ntall pages, drawn on the app\'s canvas:');
   const svgPage = (natural = 1) => `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="2400"><use href="#s0" y="4"/><use xlink:href="#s1" y="-4"/>` +
     `${slice('s0', 'A0', 0, 1200, natural)}${slice('s1', 'A1', 1204, 1196, natural)}</svg>`;
 
-  class AppResponse { // only rawData can be set on the app's own response
+  // Only rawData can be set on the app's own response, and its text is read
+  // from whatever bytes it holds at the time: an SVG page's text is gone once
+  // the drawn page replaces its bytes.
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  class AppResponse {
     #raw; #request; #text; #type;
     constructor(text, rawData, request, type) { this.#text = text; this.#raw = rawData; this.#request = request; this.#type = type; }
-    get data() { return this.#text; }
+    get data() {
+      if (this.#text !== undefined) return this.#text;
+      try { return utf8.decode(this.#raw.bytes); } catch { return undefined; }
+    }
     get status() { return 200; }
     get headers() { return { 'content-type': this.#type }; }
     get request() { return this.#request; }
@@ -309,7 +316,7 @@ console.log('\ntall pages, drawn on the app\'s canvas:');
   }
   const { InterceptorChain } = load('common/Interceptor.js');
   const chain = new InterceptorChain({ interceptor: new (load('src/Toonkotsu/network.js').ToonkotsuInterceptor)() });
-  const page = async (text, type = 'image/svg+xml', textToApp = text) => {
+  const page = async (text, type = 'image/svg+xml', textToApp = undefined) => {
     const request = await chain.interceptRequest({ url: `${IMG}/api/page/wqk4fp95b~x~aaa~ch0001/data/3`, method: 'GET', headers: {}, cookies: [] });
     const response = new AppResponse(textToApp, { bytes: Uint8Array.from(Buffer.from(text, 'latin1')) }, request, type);
     const original = response.rawData;

@@ -80,7 +80,7 @@ import {
 export const ToonkotsuInfo = sourceInfo({
     name: "Toonkotsu",
     description: "Extension that pulls content from toonkotsu.com.",
-    version: "2.0.1",
+    version: "2.0.2",
     icon: "icon.png",
     language: "English",
     websiteBaseURL: DOMAIN,
