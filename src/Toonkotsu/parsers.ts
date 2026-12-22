@@ -259,7 +259,9 @@ export const parseChapters = (
     sourceManga: SourceManga,
     { mainOnly, hiddenGroups = [], preferredGroups = [], likes = {} }: ChapterListOptions,
 ): { chapters: Chapter[]; pages: Map<string, number> } => {
-    const hidden = new Set(hiddenGroups);
+    // The site marks some groups "(Official)", which nobody types.
+    const groupKey = (name: string): string => name.toLowerCase().replace(/\s*\(official\)$/, "");
+    const hidden = new Set(hiddenGroups.map(groupKey));
     const shown = chapters.filter((row) => !groupsOf(row).some((name) => hidden.has(name.toLowerCase())));
     if (shown.length === 0 && chapters.length > 0) {
         // Otherwise the app is told there are no chapters, as if the site had lost them.
