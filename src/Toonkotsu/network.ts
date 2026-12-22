@@ -43,7 +43,9 @@ export class ToonkotsuInterceptor extends PaperbackInterceptor {
         }
         headers.referer = headers.referer ?? `${DOMAIN}/`;
         headers["user-agent"] = await Application.getDefaultUserAgent();
-        return { ...request, headers };
+        // Without this cookie the site answers a page with a script that sets it and reloads; the API doesn't ask.
+        const cookies = /\/api\//.test(request.url) ? request.cookies : { ...request.cookies, tkv: "1" };
+        return { ...request, headers, cookies };
     }
 
     override async interceptResponse(
