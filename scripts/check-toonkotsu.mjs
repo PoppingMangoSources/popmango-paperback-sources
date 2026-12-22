@@ -258,7 +258,7 @@ t('  the API asks for JSON', sent(`${D}/api/tags`)?.headers.accept, 'application
 saved.set('stored_cookies', { guest: 'stale' }); // a guest session an older build kept
 const fresh = new Toonkotsu(require('cheerio'));
 await fresh.getPages({ chapterId: 'wqk4fp95b%7Ex%7Eyyy%7Ech0001', sourceManga: { mangaId: 'wqk4fp95b' } });
-t('  an older build\'s stored guest cookie is not sent', JSON.stringify(last().cookies), '[]');
+t('  an older build\'s stored guest cookie is not sent, only the site\'s own', last().cookies.map(c => c.name).join(), 'tkv');
 challenge = true;
 const blocked = await error(() => coldStart.getChapterList({ mangaId: 'wnew00001' }));
 t('  a Cloudflare challenge opens the site to clear it', `${blocked instanceof CloudflareError} ${blocked.request?.url}`, `true ${D}/`);
