@@ -504,7 +504,12 @@ export class Toonkotsu extends PopmangoSource {
         );
 
         return {
-            items: toSearchResults(result.items),
+            // Most titles have no demographic, and the site can't ask for those, so these are left out here.
+            items: toSearchResults(
+                result.items.filter(
+                    ({ demographic }) => !excluded.get(FILTERS.DEMOGRAPHIC)?.includes(demographic ?? "none"),
+                ),
+            ),
             metadata: hasNext(result) ? ({ page: page + 1 } satisfies PageMetadata) : undefined,
         };
     }
