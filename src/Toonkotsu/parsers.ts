@@ -278,14 +278,16 @@ export const parseChapters = (
             const index = preferredGroups.findIndex((group) => names.includes(group));
             return index < 0 ? preferredGroups.length : index;
         };
+        const uploadedAt = (row: ChapterRow): number => Date.parse(row.date ?? "") || 0;
+        // Preferred group first, then likes, then the newer upload.
+        const compare = (a: ChapterRow, b: ChapterRow): number =>
+            preference(a) - preference(b) ||
+            (likes[b.id] ?? 0) - (likes[a.id] ?? 0) ||
+            uploadedAt(b) - uploadedAt(a);
         const best = new Map<string, ChapterRow>();
         for (const row of shown) {
             const current = best.get(key(row));
-            const better =
-                current === undefined ||
-                preference(row) - preference(current) < 0 ||
-                (preference(row) === preference(current) && (likes[row.id] ?? 0) > (likes[current.id] ?? 0));
-            if (better) {
+            if (current === undefined || compare(row, current) < 0) {
                 best.set(key(row), row);
             }
         }
