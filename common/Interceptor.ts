@@ -208,9 +208,14 @@ export class InterceptorChain implements SourceInterceptor {
             param: response.request.param,
         };
 
+        // Read once: the app works out `data` from the bytes it holds, so once
+        // new bytes are written it reads differently, though the source left
+        // the text alone. Each change is judged against what the source got.
+        const text = response.data ?? "";
+        const raw = response.rawData;
         const body = await this.interceptor.interceptResponse(request, response, {
-            text: response.data ?? "",
-            raw: response.rawData,
+            text,
+            raw,
             contentType: headerValue(response.headers, "content-type"),
         });
 
@@ -222,7 +227,7 @@ export class InterceptorChain implements SourceInterceptor {
             body.contentType !== undefined &&
             body.contentType !== headerValue(response.headers, "content-type");
 
-        if (body.text === (response.data ?? "") && body.raw === response.rawData && !contentTypeChanged) {
+        if (body.text === text && body.raw === raw && !contentTypeChanged) {
             return response;
         }
 
@@ -237,10 +242,10 @@ export class InterceptorChain implements SourceInterceptor {
         const mutable = response as { data?: string; rawData?: RawData; mimeType?: string };
         let written = false;
         try {
-            if (body.raw !== response.rawData) {
+            if (body.raw !== raw) {
                 mutable.rawData = body.raw;
             }
-            if (body.text !== (response.data ?? "")) {
+            if (body.text !== text) {
                 mutable.data = body.text;
             }
             written = true;
