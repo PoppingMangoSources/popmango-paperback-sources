@@ -262,7 +262,7 @@ export const parseChapters = (
     // The site marks some groups "(Official)", which nobody types.
     const groupKey = (name: string): string => name.toLowerCase().replace(/\s*\(official\)$/, "");
     const hidden = new Set(hiddenGroups.map(groupKey));
-    const shown = chapters.filter((row) => !groupsOf(row).some((name) => hidden.has(name.toLowerCase())));
+    const shown = chapters.filter((row) => !groupsOf(row).some((name) => hidden.has(groupKey(name))));
     if (shown.length === 0 && chapters.length > 0) {
         // Otherwise the app is told there are no chapters, as if the site had lost them.
         throw new Error("Every upload of this series is by a group in Hidden Groups.");
