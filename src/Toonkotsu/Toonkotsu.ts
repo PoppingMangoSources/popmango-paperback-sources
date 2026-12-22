@@ -531,9 +531,7 @@ export class Toonkotsu extends PopmangoSource {
             preferredGroups: this.groupList(STATE_KEYS.PREFERRED_GROUPS),
             likes: mainOnly ? await fetchChapterLikes(id) : undefined,
         });
-        for (const [chapterId, count] of pages) {
-            this.pageCounts.set(chapterId, count);
-        }
+        this.pageCounts = pages;
         return chapters;
     }
 
