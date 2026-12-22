@@ -471,7 +471,8 @@ export class Toonkotsu extends PopmangoSource {
                 ...params,
                 q: title || undefined,
                 sort: sort === "relevance" && !title ? undefined : sort,
-                dir: chosen(FILTERS.ORDER)[0] === "asc" ? "asc" : undefined,
+                // The site's "asc" means reversed, and titles already start at A.
+                dir: chosen(FILTERS.ORDER)[0] === (sort === "title" ? "desc" : "asc") ? "asc" : undefined,
                 tags: includedTags.join(",") || undefined,
                 without: [...new Set([...(params.without?.split(",") ?? []), ...excludedTags])].join(",") || undefined,
                 mode: chosen(FILTERS.MODE)[0] === "any" ? "any" : undefined,
