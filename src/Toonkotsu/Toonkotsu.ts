@@ -451,6 +451,23 @@ export class Toonkotsu extends PopmangoSource {
 
         const included = groupTags(query.includedTags);
         const excluded = groupTags(query.excludedTags);
+        // The site can only rule out tags, so ruling out one of these asks for the rest.
+        const choices = {
+            [FILTERS.RATING]: this.contentRatings,
+            [FILTERS.COUNTRY]: TYPE_OPTIONS.filter(({ id }) => this.types.includes(id)).map(({ origin }) => origin),
+            [FILTERS.STATUS]: STATUS_OPTIONS.map(({ id }) => id),
+        };
+        for (const [section, all] of Object.entries(choices)) {
+            const ruledOut = excluded.get(section);
+            if (ruledOut === undefined) {
+                continue;
+            }
+            const rest = (included.get(section) ?? all).filter((id) => !ruledOut.includes(id));
+            if (rest.length === 0) {
+                return { items: [] };
+            }
+            included.set(section, rest);
+        }
         const chosen = (section: string): string[] => included.get(section) ?? [];
 
         const page = (metadata as PageMetadata | undefined)?.page ?? 1;
