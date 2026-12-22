@@ -274,8 +274,8 @@ export const parseChapters = (
             return `${volume}|${number ?? `one:${cleanText(row.title) || row.id}`}`;
         };
         const preference = (row: ChapterRow): number => {
-            const names = groupsOf(row).map((name) => name.toLowerCase());
-            const index = preferredGroups.findIndex((group) => names.includes(group));
+            const names = groupsOf(row).map(groupKey);
+            const index = preferredGroups.findIndex((group) => names.includes(groupKey(group)));
             return index < 0 ? preferredGroups.length : index;
         };
         const uploadedAt = (row: ChapterRow): number => Date.parse(row.date ?? "") || 0;
